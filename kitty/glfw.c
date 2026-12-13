@@ -537,7 +537,7 @@ refresh_callback(GLFWwindow *w) {
     request_tick_callback();
 }
 
-static int
+int
 key_to_modifier(uint32_t key, bool *is_left) {
     *is_left = false;
     switch (key) {

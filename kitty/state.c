@@ -12,6 +12,8 @@
 #include <math.h>
 #include <sys/mman.h>
 
+#include "keys.h"
+
 GlobalState global_state = {{0}};
 
 #define REMOVER(array, qid, count, destroy, capacity) \
@@ -448,6 +450,7 @@ destroy_window(Window *w) {
     drag_free_offer(w, true);
     free(w->pending_clicks.clicks);
     zero_at_ptr(&w->pending_clicks);
+    resolve_key_gestures(w, false);
     free_buffered_keys(w);
     Py_CLEAR(w->render_data.screen);
     Py_CLEAR(w->title);
@@ -809,6 +812,7 @@ set_active_window(id_type os_window_id, id_type tab_id, id_type window_id, id_ty
 static bool
 buffer_keys_in_window(id_type os_window_id, id_type tab_id, id_type window_id, bool enable) {
     WITH_WINDOW(os_window_id, tab_id, window_id)
+    if (enable && !window->buffered_keys.enabled) { resolve_key_gestures(window, true); }
     window->buffered_keys.enabled = enable;
     if (!enable) dispatch_buffered_keys(window);
     return true;

@@ -1193,6 +1193,33 @@ fallback to 0.5.
 )
 
 opt(
+    'double_press_interval',
+    '0.0',
+    option_type='float',
+    ctype='time',
+    long_text="""
+The maximum interval in seconds between successive key presses
+for double-press recognition. Zero or negative values disable
+recognition entirely.
+""",
+)
+
+opt(
+    'double_press_modifier_keys',
+    'none',
+    option_type='to_modifiers',
+    ctype='uint',
+    long_text="""
+The modifier keys eligible for standalone double-press gestures. Specify
+modifier names joined by plus signs, for example
+:code:`shift+ctrl+super`. The value :code:`none` disables standalone
+modifier gestures without disabling modified target gestures. On macOS,
+:code:`super` represents the Command key. Enabling a modifier enables both
+its left and right physical variants, which remain distinct input events.
+""",
+)
+
+opt(
     'focus_follows_mouse',
     'no',
     choices=('no', 'n', 'false', 'y', 'yes', 'true', 'drop'),

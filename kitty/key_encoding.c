@@ -9,7 +9,7 @@
 #include "charsets.h"
 
 typedef enum { SHIFT = 1, ALT = 2, CTRL = 4, SUPER = 8, HYPER = 16, META = 32, CAPS_LOCK = 64, NUM_LOCK = 128 } ModifierMasks;
-typedef enum { PRESS = 0, REPEAT = 1, RELEASE = 2 } KeyAction;
+typedef enum { PRESS = 0, REPEAT = 1, RELEASE = 2, DOUBLE_PRESS = 3 } KeyAction;
 #define LOCK_MASK (CAPS_LOCK | NUM_LOCK)
 typedef struct {
     uint32_t key, shifted_key, alternate_key;
@@ -52,7 +52,7 @@ convert_glfw_mods(int mods, KeyEvent *ev, const unsigned key_encoding_flags) {
 
 static void
 init_encoding_data(EncodingData *ans, const KeyEvent *ev) {
-    ans->add_actions = ev->report_all_event_types && ev->action != PRESS;
+    ans->add_actions = ev->action == DOUBLE_PRESS || (ev->report_all_event_types && ev->action != PRESS);
     ans->has_mods = ev->mods.encoded[0] && (ev->mods.encoded[0] != '1' || ev->mods.encoded[1]);
     ans->add_alternates = ev->report_alternate_key && ((ev->shifted_key > 0 && ev->mods.shift) || ev->alternate_key > 0);
     if (ans->add_alternates) {
@@ -163,31 +163,50 @@ encode_function_key(const KeyEvent *ev, char *output) {
     char csi_trailer = 'u';
     uint32_t key_number = ev->key;
     bool legacy_mode = !ev->report_all_event_types && !ev->disambiguate && !ev->report_text;
-
-    if (ev->cursor_key_mode && legacy_mode && !ev->mods.value) {
-        switch (key_number) {
-            case GLFW_FKEY_UP: SIMPLE("\x1bOA");
-            case GLFW_FKEY_DOWN: SIMPLE("\x1bOB");
-            case GLFW_FKEY_RIGHT: SIMPLE("\x1bOC");
-            case GLFW_FKEY_LEFT: SIMPLE("\x1bOD");
-            case GLFW_FKEY_KP_BEGIN: SIMPLE("\x1bOE");
-            case GLFW_FKEY_END: SIMPLE("\x1bOF");
-            case GLFW_FKEY_HOME: SIMPLE("\x1bOH");
-            default: break;
-        }
-    }
-    if (!ev->mods.value) {
-        if (!ev->disambiguate && !ev->report_text && key_number == GLFW_FKEY_ESCAPE) SIMPLE("\x1b");
-        if (legacy_mode) {
+    const bool derived_event = ev->action == DOUBLE_PRESS;
+    if (!derived_event) {
+        if (ev->cursor_key_mode && legacy_mode && !ev->mods.value) {
             switch (key_number) {
-                case GLFW_FKEY_F1: SIMPLE("\x1bOP");
-                case GLFW_FKEY_F2: SIMPLE("\x1bOQ");
-                case GLFW_FKEY_F3: SIMPLE("\x1bOR");
-                case GLFW_FKEY_F4: SIMPLE("\x1bOS");
+                case GLFW_FKEY_UP: SIMPLE("\x1bOA");
+                case GLFW_FKEY_DOWN: SIMPLE("\x1bOB");
+                case GLFW_FKEY_RIGHT: SIMPLE("\x1bOC");
+                case GLFW_FKEY_LEFT: SIMPLE("\x1bOD");
+                case GLFW_FKEY_KP_BEGIN: SIMPLE("\x1bOE");
+                case GLFW_FKEY_END: SIMPLE("\x1bOF");
+                case GLFW_FKEY_HOME: SIMPLE("\x1bOH");
                 default: break;
             }
         }
-        if (!ev->report_text) {
+        if (!ev->mods.value) {
+            if (!ev->disambiguate && !ev->report_text && key_number == GLFW_FKEY_ESCAPE) SIMPLE("\x1b");
+            if (legacy_mode) {
+                switch (key_number) {
+                    case GLFW_FKEY_F1: SIMPLE("\x1bOP");
+                    case GLFW_FKEY_F2: SIMPLE("\x1bOQ");
+                    case GLFW_FKEY_F3: SIMPLE("\x1bOR");
+                    case GLFW_FKEY_F4: SIMPLE("\x1bOS");
+                    default: break;
+                }
+            }
+            if (!ev->report_text) {
+                switch (key_number) {
+                    case GLFW_FKEY_ENTER:
+                        if (ev->action == RELEASE) return -1;
+                        SIMPLE("\r");
+                    case GLFW_FKEY_BACKSPACE:
+                        if (ev->action == RELEASE) return -1;
+                        SIMPLE("\x7f");
+                    case GLFW_FKEY_TAB:
+                        if (ev->action == RELEASE) return -1;
+                        SIMPLE("\t");
+                    default: break;
+                }
+            }
+        } else if (legacy_mode) {
+            int num = legacy_functional_key_encoding_with_modifiers(key_number, ev, output);
+            if (num > -1) return num;
+        }
+        if (!(ev->mods.value & ~LOCK_MASK) && !ev->report_text) {
             switch (key_number) {
                 case GLFW_FKEY_ENTER:
                     if (ev->action == RELEASE) return -1;
@@ -200,23 +219,6 @@ encode_function_key(const KeyEvent *ev, char *output) {
                     SIMPLE("\t");
                 default: break;
             }
-        }
-    } else if (legacy_mode) {
-        int num = legacy_functional_key_encoding_with_modifiers(key_number, ev, output);
-        if (num > -1) return num;
-    }
-    if (!(ev->mods.value & ~LOCK_MASK) && !ev->report_text) {
-        switch (key_number) {
-            case GLFW_FKEY_ENTER:
-                if (ev->action == RELEASE) return -1;
-                SIMPLE("\r");
-            case GLFW_FKEY_BACKSPACE:
-                if (ev->action == RELEASE) return -1;
-                SIMPLE("\x7f");
-            case GLFW_FKEY_TAB:
-                if (ev->action == RELEASE) return -1;
-                SIMPLE("\t");
-            default: break;
         }
     }
 #undef SIMPLE
@@ -441,8 +443,33 @@ startswith_ascii_control_char(const char *p) {
     return false;
 }
 
+bool
+double_press_eligible(const GLFWkeyevent *e, const unsigned key_encoding_flags) {
+    if (!(key_encoding_flags & KEY_ENCODING_REPORT_DOUBLE_PRESS) || e->action != GLFW_PRESS || !e->key ||
+        (e->text && !startswith_ascii_control_char(e->text))) {
+        return false;
+    }
+    if (is_modifier_key(e->key) && !double_press_modifier_key_enabled(e->key)) { return false; }
+    switch (e->key) {
+        case GLFW_FKEY_BACKSPACE:
+        case GLFW_FKEY_DELETE:
+        case GLFW_FKEY_UP:
+        case GLFW_FKEY_DOWN:
+        case GLFW_FKEY_LEFT:
+        case GLFW_FKEY_RIGHT:
+        case GLFW_FKEY_HOME:
+        case GLFW_FKEY_END:
+        case GLFW_FKEY_PAGE_UP:
+        case GLFW_FKEY_PAGE_DOWN:
+        case GLFW_FKEY_ENTER:
+        case GLFW_FKEY_TAB:
+        case GLFW_FKEY_ESCAPE: return false;
+        default: return true;
+    }
+}
+
 int
-encode_glfw_key_event(const GLFWkeyevent *e, const bool cursor_key_mode, const unsigned key_encoding_flags, char *output) {
+encode_glfw_key_event(const GLFWkeyevent *e, const bool cursor_key_mode, const unsigned key_encoding_flags, const bool double_press, char *output) {
     KeyEvent ev = {
         .key = e->key,
         .shifted_key = e->shifted_key,
@@ -454,17 +481,28 @@ encode_glfw_key_event(const GLFWkeyevent *e, const bool cursor_key_mode, const u
         .report_alternate_key = key_encoding_flags & 4,
         .report_text = key_encoding_flags & 8,
         .embed_text = key_encoding_flags & 16};
-    if (!ev.report_text && is_modifier_key(e->key)) return 0;
+
     ev.has_text = e->text && !startswith_ascii_control_char(e->text);
+
     if (!ev.key && !ev.has_text) return 0;
+
     bool send_text_standalone = !ev.report_text;
+
     if (!ev.disambiguate && !ev.report_text && GLFW_FKEY_KP_0 <= ev.key && ev.key <= GLFW_FKEY_KP_BEGIN) { ev.key = convert_kp_key_to_normal_key(ev.key); }
+
     switch (e->action) {
         case GLFW_PRESS: ev.action = PRESS; break;
         case GLFW_REPEAT: ev.action = REPEAT; break;
         case GLFW_RELEASE: ev.action = RELEASE; break;
     }
-    if (send_text_standalone && ev.has_text && (ev.action == PRESS || ev.action == REPEAT)) return SEND_TEXT_TO_CHILD;
+
+    if (double_press && double_press_eligible(e, key_encoding_flags)) { ev.action = DOUBLE_PRESS; }
+
+    if (!ev.report_text && is_modifier_key(e->key) && ev.action != DOUBLE_PRESS) { return 0; }
+
+    if (send_text_standalone && ev.has_text && (ev.action == PRESS || ev.action == REPEAT)) { return SEND_TEXT_TO_CHILD; }
+
     convert_glfw_mods(e->mods, &ev, key_encoding_flags);
+
     return encode_key(&ev, output);
 }

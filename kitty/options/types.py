@@ -359,6 +359,8 @@ option_names = (
     'detect_urls',
     'dim_opacity',
     'disable_ligatures',
+    'double_press_interval',
+    'double_press_modifier_keys',
     'drag_threshold',
     'draw_minimal_borders',
     'draw_window_borders_for_single_window',
@@ -590,6 +592,8 @@ class Options:
     detect_urls: bool = True
     dim_opacity: float = 0.4
     disable_ligatures: int = 0
+    double_press_interval: float = 0.0
+    double_press_modifier_keys: int = 0
     drag_threshold: int = 5
     draw_minimal_borders: bool = True
     draw_window_borders_for_single_window: bool = False

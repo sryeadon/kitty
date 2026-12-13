@@ -990,6 +990,12 @@ class Parser:
     def disable_ligatures(self, val: str, ans: dict[str, typing.Any]) -> None:
         ans['disable_ligatures'] = disable_ligatures(val)
 
+    def double_press_interval(self, val: str, ans: dict[str, typing.Any]) -> None:
+        ans['double_press_interval'] = float(val)
+
+    def double_press_modifier_keys(self, val: str, ans: dict[str, typing.Any]) -> None:
+        ans['double_press_modifier_keys'] = to_modifiers(val)
+
     def drag_threshold(self, val: str, ans: dict[str, typing.Any]) -> None:
         ans['drag_threshold'] = positive_int(val)
 

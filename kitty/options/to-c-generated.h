@@ -4,6 +4,7 @@
 #include "to-c.h"
 
 
+
 static void
 convert_from_python_font_size(PyObject *val, Options *opts) {
     opts->font_size = PyFloat_AsDouble(val);
@@ -716,6 +717,32 @@ convert_from_opts_click_interval(PyObject *py_opts, Options *opts) {
     PyObject *ret = PyObject_GetAttrString(py_opts, "click_interval");
     if (ret == NULL) return;
     convert_from_python_click_interval(ret, opts);
+    Py_DECREF(ret);
+}
+
+static void
+convert_from_python_double_press_interval(PyObject *val, Options *opts) {
+    opts->double_press_interval = parse_s_double_to_monotonic_t(val);
+}
+
+static void
+convert_from_opts_double_press_interval(PyObject *py_opts, Options *opts) {
+    PyObject *ret = PyObject_GetAttrString(py_opts, "double_press_interval");
+    if (ret == NULL) return;
+    convert_from_python_double_press_interval(ret, opts);
+    Py_DECREF(ret);
+}
+
+static void
+convert_from_python_double_press_modifier_keys(PyObject *val, Options *opts) {
+    opts->double_press_modifier_keys = PyLong_AsUnsignedLong(val);
+}
+
+static void
+convert_from_opts_double_press_modifier_keys(PyObject *py_opts, Options *opts) {
+    PyObject *ret = PyObject_GetAttrString(py_opts, "double_press_modifier_keys");
+    if (ret == NULL) return;
+    convert_from_python_double_press_modifier_keys(ret, opts);
     Py_DECREF(ret);
 }
 
@@ -1701,6 +1728,10 @@ convert_opts_from_python_opts(PyObject *py_opts, Options *opts) {
     convert_from_opts_select_by_word_characters_forward(py_opts, opts);
     if (PyErr_Occurred()) return false;
     convert_from_opts_click_interval(py_opts, opts);
+    if (PyErr_Occurred()) return false;
+    convert_from_opts_double_press_interval(py_opts, opts);
+    if (PyErr_Occurred()) return false;
+    convert_from_opts_double_press_modifier_keys(py_opts, opts);
     if (PyErr_Occurred()) return false;
     convert_from_opts_focus_follows_mouse(py_opts, opts);
     if (PyErr_Occurred()) return false;

@@ -47,6 +47,14 @@ is_modifier_key(const uint32_t key) {
     END_ALLOW_CASE_RANGE
 }
 
+bool
+double_press_modifier_key_enabled(const uint32_t key) {
+    bool is_left;
+    const int modifier = key_to_modifier(key, &is_left);
+
+    return modifier > 0 && (OPT(double_press_modifier_keys) & (unsigned)modifier) != 0;
+}
+
 static bool
 is_no_action_key(const uint32_t key, const uint32_t native_key) {
     switch (native_key) {
@@ -195,7 +203,7 @@ format_mods(unsigned mods) {
 }
 
 static void
-send_key_to_child(id_type window_id, Screen *screen, const GLFWkeyevent *ev) {
+send_key_to_child(id_type window_id, Screen *screen, const GLFWkeyevent *ev, const bool double_press) {
     const int action = ev->action;
     const uint32_t key = ev->key, native_key = ev->native_key;
     const char *text = ev->text ? ev->text : "";
@@ -208,7 +216,7 @@ send_key_to_child(id_type window_id, Screen *screen, const GLFWkeyevent *ev) {
         screen_history_scroll(screen, SCROLL_FULL, false); // scroll back to bottom
     }
     char encoded_key[KEY_BUFFER_SIZE] = {0};
-    int size = encode_glfw_key_event(ev, screen->modes.mDECCKM, screen_current_key_encoding_flags(screen), encoded_key);
+    int size = encode_glfw_key_event(ev, screen->modes.mDECCKM, screen_current_key_encoding_flags(screen), double_press, encoded_key);
     if (size == SEND_TEXT_TO_CHILD) {
         schedule_write_to_child(window_id, 1, text, strlen(text));
         debug("sent key as text to child (window_id: %llu): %s\n", window_id, text);
@@ -243,7 +251,7 @@ dispatch_buffered_keys(Window *w) {
     GLFWkeyevent *keys = w->buffered_keys.key_data;
     for (size_t i = 0; i < w->buffered_keys.count; i++) {
         debug("Sending previously buffered key ");
-        send_key_to_child(w->id, w->render_data.screen, keys + i);
+        send_key_to_child(w->id, w->render_data.screen, keys + i, false);
     }
     free_buffered_keys(w);
 }
@@ -255,6 +263,257 @@ free_buffered_keys(Window *w) {
     for (size_t i = 0; i < w->buffered_keys.count; i++) free((char *)keys[i].text);
     free(w->buffered_keys.key_data);
     zero_at_ptr(&w->buffered_keys);
+}
+
+static void
+clear_retained_key_event(RetainedKeyEvent *retained) {
+    if (retained->valid) { free((char *)retained->event.text); }
+    zero_at_ptr(retained);
+}
+
+static void
+retain_key_event(RetainedKeyEvent *retained, const GLFWkeyevent *event) {
+    clear_retained_key_event(retained);
+
+    retained->event = *event;
+    retained->event.text = NULL;
+
+    if (event->text) {
+        retained->event.text = strdup(event->text);
+        if (!retained->event.text) { fatal("Out of memory"); }
+    }
+    retained->valid = true;
+}
+
+static bool
+same_physical_key(const GLFWkeyevent *first, const GLFWkeyevent *second) {
+    if (first->key != second->key) { return false; }
+    if (first->native_key_id || second->native_key_id) { return first->native_key_id == second->native_key_id; }
+    return first->native_key == second->native_key;
+}
+
+static bool
+is_matching_second_press(const Window *w, const GLFWkeyevent *event) {
+    const KeyGesture *gesture = &w->key_gesture;
+    const int modifier_mask = GLFW_MOD_SHIFT | GLFW_MOD_ALT | GLFW_MOD_CONTROL | GLFW_MOD_SUPER | GLFW_MOD_HYPER | GLFW_MOD_META;
+
+    return event->action == GLFW_PRESS && gesture->release.valid && same_physical_key(&gesture->press.event, event) &&
+           (gesture->press.event.mods & modifier_mask) == (event->mods & modifier_mask) && monotonic() - gesture->pressed_at <= OPT(double_press_interval);
+}
+
+static void
+clear_key_gesture(Window *w) {
+    KeyGesture *gesture = &w->key_gesture;
+
+    if (gesture->timer_id) { remove_main_loop_timer(gesture->timer_id); }
+
+    clear_retained_key_event(&gesture->press);
+    clear_retained_key_event(&gesture->release);
+    zero_at_ptr(gesture);
+}
+
+static void
+commit_single_gesture(Window *w) {
+    KeyGesture *gesture = &w->key_gesture;
+    Screen *screen = w->render_data.screen;
+
+    if (screen && gesture->press.valid) {
+        send_key_to_child(w->id, screen, &gesture->press.event, false);
+
+        if (gesture->release.valid) { send_key_to_child(w->id, screen, &gesture->release.event, false); }
+    }
+
+    clear_key_gesture(w);
+}
+
+void
+resolve_key_gestures(Window *w, const bool commit_pending) {
+    if (!w) { return; }
+
+    if (commit_pending) {
+        commit_single_gesture(w);
+    } else {
+        clear_key_gesture(w);
+    }
+
+    zero_at_ptr(&w->modifier_gesture);
+}
+
+static void
+expire_key_gesture(const id_type timer_id, void *callback_data) {
+    const id_type window_id = (id_type)(uintptr_t)callback_data;
+    Window *w = window_for_window_id(window_id);
+
+    if (!w || w->key_gesture.timer_id != timer_id) { return; }
+
+    w->key_gesture.timer_id = 0;
+    commit_single_gesture(w);
+}
+
+static bool
+process_modifier_gesture(Window *w, const GLFWkeyevent *event) {
+    ModifierGesture *gesture = &w->modifier_gesture;
+    Screen *screen = w->render_data.screen;
+    const unsigned flags = screen ? screen_current_key_encoding_flags(screen) : 0;
+    const bool enabled = OPT(double_press_interval) > 0 && (flags & KEY_ENCODING_REPORT_DOUBLE_PRESS);
+    const bool is_tap_modifier = double_press_modifier_key_enabled(event->key);
+    if (!enabled) {
+        zero_at_ptr(gesture);
+        return false;
+    }
+
+    if (!is_tap_modifier) {
+        if (gesture->phase != MODIFIER_GESTURE_NONE && (event->action == GLFW_PRESS || event->action == GLFW_REPEAT)) { zero_at_ptr(gesture); }
+        return false;
+    }
+
+    switch (gesture->phase) {
+        case MODIFIER_GESTURE_NONE:
+            if (event->action == GLFW_PRESS) {
+                gesture->first_press = *event;
+                gesture->first_press.text = NULL;
+                gesture->first_pressed_at = monotonic();
+                gesture->phase = MODIFIER_GESTURE_FIRST_DOWN;
+                return true;
+            }
+            return false;
+
+        case MODIFIER_GESTURE_FIRST_DOWN:
+            if (event->action == GLFW_RELEASE && same_physical_key(&gesture->first_press, event)) {
+                gesture->phase = MODIFIER_GESTURE_WAITING_SECOND_PRESS;
+                return true;
+            }
+
+            if (event->action == GLFW_PRESS) {
+                zero_at_ptr(gesture);
+                gesture->first_press = *event;
+                gesture->first_press.text = NULL;
+                gesture->first_pressed_at = monotonic();
+                gesture->phase = MODIFIER_GESTURE_FIRST_DOWN;
+                return true;
+            }
+
+            zero_at_ptr(gesture);
+            return false;
+
+        case MODIFIER_GESTURE_WAITING_SECOND_PRESS:
+            if (event->action != GLFW_PRESS) { return false; }
+
+            if (same_physical_key(&gesture->first_press, event) && monotonic() - gesture->first_pressed_at <= OPT(double_press_interval)) {
+                gesture->second_press = *event;
+                gesture->second_press.text = NULL;
+                gesture->phase = MODIFIER_GESTURE_SECOND_DOWN;
+                return true;
+            }
+
+            zero_at_ptr(gesture);
+            gesture->first_press = *event;
+            gesture->first_press.text = NULL;
+            gesture->first_pressed_at = monotonic();
+            gesture->phase = MODIFIER_GESTURE_FIRST_DOWN;
+            return true;
+
+        case MODIFIER_GESTURE_SECOND_DOWN:
+            if (event->action == GLFW_RELEASE && same_physical_key(&gesture->second_press, event)) {
+                if (screen) {
+                    send_key_to_child(w->id, screen, &gesture->second_press, true);
+                    send_key_to_child(w->id, screen, event, false);
+                }
+
+                zero_at_ptr(gesture);
+                return true;
+            }
+
+            if (event->action == GLFW_PRESS) {
+                zero_at_ptr(gesture);
+                gesture->first_press = *event;
+                gesture->first_press.text = NULL;
+                gesture->first_pressed_at = monotonic();
+                gesture->phase = MODIFIER_GESTURE_FIRST_DOWN;
+                return true;
+            }
+
+            zero_at_ptr(gesture);
+            return false;
+    }
+
+    return false;
+}
+
+static bool
+process_key_gesture(Window *w, const GLFWkeyevent *event) {
+    KeyGesture *gesture = &w->key_gesture;
+    Screen *screen = w->render_data.screen;
+    const unsigned flags = screen ? screen_current_key_encoding_flags(screen) : 0;
+    const int modifier_mask = GLFW_MOD_SHIFT | GLFW_MOD_ALT | GLFW_MOD_CONTROL | GLFW_MOD_SUPER | GLFW_MOD_HYPER | GLFW_MOD_META;
+    const bool enabled = OPT(double_press_interval) > 0 && (flags & KEY_ENCODING_REPORT_DOUBLE_PRESS);
+    const bool eligible =
+        event->action == GLFW_PRESS && !is_modifier_key(event->key) && (event->mods & modifier_mask) != 0 && double_press_eligible(event, flags);
+
+    if (!enabled) {
+        if (gesture->press.valid) { commit_single_gesture(w); }
+        return false;
+    }
+
+    if (is_modifier_key(event->key)) {
+        if (gesture->press.valid && (event->action == GLFW_PRESS || event->action == GLFW_RELEASE)) { commit_single_gesture(w); }
+        return false;
+    }
+
+    if (!gesture->press.valid) {
+        if (eligible) {
+            retain_key_event(&gesture->press, event);
+            gesture->pressed_at = monotonic();
+            return true;
+        }
+        return false;
+    }
+
+    switch (event->action) {
+        case GLFW_REPEAT: commit_single_gesture(w); return false;
+
+        case GLFW_RELEASE:
+            if (!same_physical_key(&gesture->press.event, event)) { return false; }
+
+            retain_key_event(&gesture->release, event);
+
+            {
+                const monotonic_t elapsed = monotonic() - gesture->pressed_at;
+                const monotonic_t interval = OPT(double_press_interval);
+
+                if (elapsed >= interval) {
+                    commit_single_gesture(w);
+                    return true;
+                }
+
+                gesture->timer_id = add_main_loop_timer(interval - elapsed, false, expire_key_gesture, (void *)(uintptr_t)w->id, NULL);
+
+                if (!gesture->timer_id) { commit_single_gesture(w); }
+            }
+
+            return true;
+
+        case GLFW_PRESS:
+            if (is_matching_second_press(w, event)) {
+                clear_key_gesture(w);
+
+                if (screen) { send_key_to_child(w->id, screen, event, true); }
+
+                return true;
+            }
+
+            commit_single_gesture(w);
+
+            if (eligible) {
+                retain_key_event(&gesture->press, event);
+                gesture->pressed_at = monotonic();
+                return true;
+            }
+
+            return false;
+    }
+
+    return false;
 }
 
 void
@@ -297,6 +556,7 @@ on_key_input(const GLFWkeyevent *ev) {
 
     // Position of the cursor inside the pre-edit text in code points, negative if unknown
     const int preedit_cursor = ev->has_ime_cursor && ev->ime_cursor <= INT_MAX ? (int)ev->ime_cursor : -1;
+    if (ev->ime_state != GLFW_IME_NONE) { resolve_key_gestures(w, true); }
     switch (ev->ime_state) {
         case GLFW_IME_WAYLAND_DONE_EVENT:
             // If we update IME position here it sends GNOME's text input system into
@@ -327,6 +587,7 @@ on_key_input(const GLFWkeyevent *ev) {
             break;
         default: debug("invalid state, ignoring\n"); return;
     }
+
     bool dispatch_ok = true, consumed = false;
 #define dispatch_key_event(name)                                      \
     {                                                                 \
@@ -348,12 +609,16 @@ on_key_input(const GLFWkeyevent *ev) {
         w = window_for_window_id(active_window_id);                   \
     }
     if (action == GLFW_PRESS || action == GLFW_REPEAT) {
+        if (w->key_gesture.press.valid && !is_matching_second_press(w, ev)) { commit_single_gesture(w); }
         w->last_special_key_pressed = 0;
         dispatch_key_event(dispatch_possible_special_key);
         if (dispatch_ok) {
             if (consumed) {
                 debug("handled as shortcut\n");
-                if (w) w->last_special_key_pressed = key;
+                if (w) {
+                    w->last_special_key_pressed = key;
+                    resolve_key_gestures(w, true);
+                }
                 return;
             }
         }
@@ -377,7 +642,9 @@ on_key_input(const GLFWkeyevent *ev) {
         // ev->text is only valid for the duration of this call
         if (ev->text && !(k->text = strdup(ev->text))) fatal("Out of memory");
         debug("buffering key until child is ready\n");
-    } else send_key_to_child(w->id, screen, ev);
+    } else if (!process_modifier_gesture(w, ev) && !process_key_gesture(w, ev)) {
+        send_key_to_child(w->id, screen, ev, false);
+    }
 #undef dispatch_key_event
 }
 
@@ -391,10 +658,10 @@ fake_scroll(Window *w, int amount, bool upwards) {
     uint8_t flags = screen_current_key_encoding_flags(screen);
     while (amount-- > 0) {
         ev.action = GLFW_PRESS;
-        int size = encode_glfw_key_event(&ev, screen->modes.mDECCKM, flags, encoded_key);
+        int size = encode_glfw_key_event(&ev, screen->modes.mDECCKM, flags, false, encoded_key);
         if (size > 0) schedule_write_to_child(w->id, 1, encoded_key, size);
         ev.action = GLFW_RELEASE;
-        size = encode_glfw_key_event(&ev, screen->modes.mDECCKM, flags, encoded_key);
+        size = encode_glfw_key_event(&ev, screen->modes.mDECCKM, flags, false, encoded_key);
         if (size > 0) schedule_write_to_child(w->id, 1, encoded_key, size);
     }
 }
@@ -428,7 +695,7 @@ pyencode_key_for_tty(PyObject *self UNUSED, PyObject *args, PyObject *kw) {
         return NULL;
     GLFWkeyevent ev = {.key = key, .shifted_key = shifted_key, .alternate_key = alternate_key, .text = text, .action = action, .mods = mods};
     char output[KEY_BUFFER_SIZE + 1] = {0};
-    int num = encode_glfw_key_event(&ev, cursor_key_mode, key_encoding_flags, output);
+    int num = encode_glfw_key_event(&ev, cursor_key_mode, key_encoding_flags, false, output);
     if (num == SEND_TEXT_TO_CHILD) return PyUnicode_FromString(text);
     return PyUnicode_FromStringAndSize(output, MAX(0, num));
 }

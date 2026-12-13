@@ -34,9 +34,10 @@ threading.Thread(target=wait_go).start()
 
 clang_files = []
 for x in os.listdir(base):
-    if x in ('dist', 'build', 'bypy', '3rdparty', 'dependencies') or x.startswith('.'):
+    if x in ('dist', 'build', 'bypy', '3rdparty', 'dependencies') or x.startswith('.') or x.endswith('.old'):
         continue
     for root, dirnames, files in os.walk(os.path.join(base, x)):
+        dirnames[:] = [d for d in dirnames if not d.startswith('.') and not d.endswith('.old')]
         for file in files:
             if file.startswith('wayland-') and os.path.basename(root) == 'glfw':
                 continue

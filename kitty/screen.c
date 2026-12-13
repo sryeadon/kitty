@@ -4794,8 +4794,19 @@ screen_report_key_encoding_flags(Screen *self) {
     write_escape_code_to_child(self, ESC_CSI, buf);
 }
 
+static void
+resolve_key_encoding_transition(Screen *self, const uint8_t previous_flags) {
+    const uint8_t current_flags = screen_current_key_encoding_flags(self);
+
+    if ((previous_flags & KEY_ENCODING_REPORT_DOUBLE_PRESS) && !(current_flags & KEY_ENCODING_REPORT_DOUBLE_PRESS)) {
+        Window *w = window_for_window_id(self->window_id);
+        if (w) { resolve_key_gestures(w, true); }
+    }
+}
+
 void
 screen_set_key_encoding_flags(Screen *self, uint32_t val, uint32_t how) {
+    const uint8_t previous_flags = screen_current_key_encoding_flags(self);
     unsigned idx = 0;
     for (unsigned i = arraysz(self->main_key_encoding_flags); i-- > 0;) {
         if (self->key_encoding_flags[i] & 0x80) {
@@ -4809,10 +4820,12 @@ screen_set_key_encoding_flags(Screen *self, uint32_t val, uint32_t how) {
     else if (how == 3) self->key_encoding_flags[idx] &= ~q;
     self->key_encoding_flags[idx] |= 0x80;
     debug_input("\x1b[35mSet key encoding flags to: %u\x1b[39m\n", screen_current_key_encoding_flags(self));
+    resolve_key_encoding_transition(self, previous_flags);
 }
 
 void
 screen_push_key_encoding_flags(Screen *self, uint32_t val) {
+    const uint8_t previous_flags = screen_current_key_encoding_flags(self);
     uint8_t q = val & 0x7f;
     const unsigned sz = arraysz(self->main_key_encoding_flags);
     unsigned current_idx = 0;
@@ -4826,10 +4839,12 @@ screen_push_key_encoding_flags(Screen *self, uint32_t val) {
     else self->key_encoding_flags[current_idx++] |= 0x80;
     self->key_encoding_flags[current_idx] = 0x80 | q;
     debug_input("\x1b[35mPushed key encoding flags to: %u\x1b[39m\n", screen_current_key_encoding_flags(self));
+    resolve_key_encoding_transition(self, previous_flags);
 }
 
 void
 screen_pop_key_encoding_flags(Screen *self, uint32_t num) {
+    const uint8_t previous_flags = screen_current_key_encoding_flags(self);
     for (unsigned i = arraysz(self->main_key_encoding_flags); num && i-- > 0;) {
         if (self->key_encoding_flags[i] & 0x80) {
             num--;
@@ -4837,6 +4852,7 @@ screen_pop_key_encoding_flags(Screen *self, uint32_t num) {
         }
     }
     debug_input("\x1b[35mPopped key encoding flags to: %u\x1b[39m\n", screen_current_key_encoding_flags(self));
+    resolve_key_encoding_transition(self, previous_flags);
 }
 
 // }}}
@@ -5596,7 +5612,7 @@ screen_fake_move_cursor_to_position(Screen *self, index_type start_x, index_type
             for (unsigned i = 0; i < count; i++) write_to_child(self, output, num);
         } else {
             GLFWkeyevent ev = {.key = key, .action = GLFW_PRESS};
-            int num = encode_glfw_key_event(&ev, false, 0, output);
+            int num = encode_glfw_key_event(&ev, false, 0, false, output);
             if (num != SEND_TEXT_TO_CHILD) {
                 for (unsigned i = 0; i < count; i++) write_to_child(self, output, num);
             }
@@ -10878,6 +10894,10 @@ focus_changed(Screen *self, PyObject *has_focus_) {
     bool previous = self->has_focus;
     bool has_focus = PyObject_IsTrue(has_focus_) ? true : false;
     if (has_focus != previous) {
+        if (!has_focus) {
+            Window *w = window_for_window_id(self->window_id);
+            if (w) { resolve_key_gestures(w, true); }
+        }
         self->has_focus = has_focus;
         if (has_focus) self->has_activity_since_last_focus = false;
         else if (screen_is_overlay_active(self)) deactivate_overlay_line(self);

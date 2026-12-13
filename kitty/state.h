@@ -221,6 +221,8 @@ typedef struct Options {
     bool generate_256_palette;
     int drag_threshold;
     float text_fg_override_threshold;
+    monotonic_t double_press_interval;
+    unsigned double_press_modifier_keys;
 } Options;
 
 typedef struct WindowLogoRenderData {
@@ -256,6 +258,32 @@ typedef struct ClickQueue {
     Click clicks[CLICK_QUEUE_SZ];
     unsigned int length;
 } ClickQueue;
+
+typedef struct RetainedKeyEvent {
+    GLFWkeyevent event;
+    bool valid;
+} RetainedKeyEvent;
+
+typedef struct KeyGesture {
+    RetainedKeyEvent press;
+    RetainedKeyEvent release;
+    monotonic_t pressed_at;
+    id_type timer_id;
+} KeyGesture;
+
+typedef enum ModifierGesturePhase {
+    MODIFIER_GESTURE_NONE,
+    MODIFIER_GESTURE_FIRST_DOWN,
+    MODIFIER_GESTURE_WAITING_SECOND_PRESS,
+    MODIFIER_GESTURE_SECOND_DOWN,
+} ModifierGesturePhase;
+
+typedef struct ModifierGesture {
+    GLFWkeyevent first_press;
+    GLFWkeyevent second_press;
+    monotonic_t first_pressed_at;
+    ModifierGesturePhase phase;
+} ModifierGesture;
 
 typedef struct MousePosition {
     unsigned cell_x, cell_y;
@@ -345,6 +373,8 @@ typedef struct Window {
         unsigned int left, top, right, bottom;
     } size_mismatch_padding;
     ClickQueue click_queues[8];
+    KeyGesture key_gesture;
+    ModifierGesture modifier_gesture;
     monotonic_t last_drag_scroll_at;
     // When the user last pressed a key or mouse button in this window, zero if never
     monotonic_t last_user_input_at;
@@ -982,6 +1012,7 @@ bool mouse_set_last_visited_cmd_output(Window *w);
 bool mouse_select_cmd_output(Window *w);
 bool move_cursor_to_mouse_if_at_shell_prompt(Window *w);
 void mouse_selection(Window *w, int code, int button);
+int key_to_modifier(uint32_t key, bool *is_left);
 const char *format_mods(unsigned mods);
 void dispatch_pending_clicks(id_type, void *);
 void send_pending_click_to_window(Window *, int);
